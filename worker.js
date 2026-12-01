@@ -3,6 +3,7 @@ import { html, useT, useStore, Page, Stat, Row, Icon, Field, MoneyInput, Sheet, 
 import { supabase } from './lib.js'
 import * as C from './calc.js'
 import { PhotoView } from './photo.js'
+import { ClosingsList } from './salary.js'
 import { SyncBadge, SyncPage } from './sync-ui.js'
 import { NotifPage, HeaderRight, useNotifyWatcher, unreadCount } from './duty.js'
 
@@ -66,7 +67,8 @@ function Cell({ entry, onCommit }) {
   const [v, setV] = useState(stored)
   const [focus, setFocus] = useState(false)
   useEffect(() => { if (!focus) setV(stored) }, [stored, focus])
-  const locked = !!entry && entry.status === 'approved'
+  const closed = !!entry && !!entry.closing_id
+  const locked = !!entry && (entry.status === 'approved' || closed)
   const cls = 'cellin' + (entry ? (entry.status === 'pending' && need ? ' pend' : entry.status === 'returned' ? ' ret' : ' ok') : '')
   function commit() {
     setFocus(false)
@@ -76,7 +78,7 @@ function Cell({ entry, onCommit }) {
     onCommit(n)
   }
   return html`<input class=${cls} inputmode="numeric" enterkeyhint="next" placeholder="" value=${v} readOnly=${locked}
-    onFocus=${(e) => { if (locked) { toast(t('Tasdiqlangan. O‘zgartirish uchun boshliqdan ruxsat so‘rang.')); e.target.blur(); return } setFocus(true); try { e.target.select() } catch (_) {} }}
+    onFocus=${(e) => { if (locked) { toast(closed ? t('Bu kunning hisobi yopilgan.') : t('Tasdiqlangan. O‘zgartirish uchun boshliqdan ruxsat so‘rang.')); e.target.blur(); return } setFocus(true); try { e.target.select() } catch (_) {} }}
     onInput=${(e) => setV(e.target.value.replace(/\D/g, '').slice(0, 5))}
     onBlur=${commit}
     onKeyDown=${(e) => {
@@ -97,7 +99,7 @@ function Notebook({ go }) {
   const models = C.live(D.models).filter((m) => m.is_active).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))
   const entries = C.live(D.work_entries)
   const cell = new Map(entries.map((e) => [e.work_date + '|' + e.model_id, e]))
-  const dates = new Set(entries.map((e) => e.work_date))
+  const dates = new Set(entries.filter((e) => !e.closing_id).map((e) => e.work_date))
   for (let i = 0; i < 3; i++) dates.add(C.addDays(today, -i))
   let rows = [...dates].filter((d) => d <= today).sort().reverse().slice(0, 120)
   if (jump) rows = [jump]
@@ -183,8 +185,8 @@ function Advances({ go }) {
   const [amount, setAmount] = useState(''); const [note, setNote] = useState('')
   if (!w) return html`<${Page} title=${t('Avans')}><${Empty} icon="clock" text=${t('Ma‘lumotlar yuklanmoqda...')} /><//>`
   const l = C.workerLedger(D, w.id)
-  const advs = C.live(D.advances).sort((a, b) => (a.created_at || 'z') < (b.created_at || 'z') ? 1 : -1)
-  const pays = C.live(D.salary_payments).sort((a, b) => (a.paid_date < b.paid_date ? 1 : -1))
+  const advs = C.live(D.advances).filter((a) => !a.closing_id).sort((a, b) => (a.created_at || 'z') < (b.created_at || 'z') ? 1 : -1)
+  const pays = C.live(D.salary_payments).filter((a) => !a.closing_id).sort((a, b) => (a.paid_date < b.paid_date ? 1 : -1))
   async function send() {
     if (!amount || amount <= 0) return toast(t('Summani kiriting'), 'err')
     if (amount > l.balance && !(await ask(`${t('So‘ralgan summa qolgan ish haqidan katta')} (${C.fmt(l.balance)}). ${t('Baribir yuborilsinmi?')}`))) return
@@ -193,10 +195,11 @@ function Advances({ go }) {
   const st = { requested: ['So‘ralgan', 'amber'], paid: ['Berilgan', 'green'], rejected: ['Rad etilgan', 'red'] }
   return html`<${Page} title=${t('Avans va hisob')} sub=${w.full_name} right=${html`<${SyncBadge} go=${go} />`}>
     <div class="card">
+      ${l.carry ? html`<div class="kv"><span>${t('Oldingi hisobdan qoldiq')}</span><b>${C.fmt(l.carry)}</b></div>` : null}
       <div class="kv"><span>${t('Jami hisoblangan maosh')}</span><b>${C.fmt(l.earned)}</b></div>
       <div class="kv"><span>− ${t('Olingan avans')}</span><b>${C.fmt(l.advances)}</b></div>
       <div class="kv"><span>− ${t('Qaytarilishi kerak bo‘lgan qarz')}</span><b>${C.fmt(l.debts)}</b></div>
-      <div class="kv"><span>− ${t('To‘langan pul')}</span><b>${C.fmt(l.paid)}</b></div>
+      ${l.paid ? html`<div class="kv"><span>− ${t('To‘langan pul')}</span><b>${C.fmt(l.paid)}</b></div>` : null}
       <div class="kv big"><span>${t('Qolgan ish haqi')}</span><b class=${l.balance >= 0 ? 'pos' : 'neg'}>${C.fmt(l.balance)} ${t('so‘m')}</b></div>
     </div>
     <div class="card"><h2 style="margin:0">${t('Avans so‘rash')}</h2>
@@ -205,6 +208,7 @@ function Advances({ go }) {
       <button class="btn primary block" onClick=${send}>${t('So‘rov yuborish')}</button>
       <span class="muted small">${t('Avansni boshliq tasdiqlaydi va pul berilganini o‘zi qayd etadi.')}</span></div>
     ${advs.length > 0 && html`<h2>${t('Avanslarim')}</h2><div class="list">${advs.map((a) => html`<${Row} icon="cash" title=${`${C.fmt(a.amount)} ${t('so‘m')}`} sub=${`${fmtDate(a.advance_date)} ${a.note || ''}`} right=${html`<span class=${'pill ' + st[a.status][1]}>${t(st[a.status][0])}</span>`} />`)}</div>`}
+    <${ClosingsList} items=${l.closings.slice().reverse()} />
     ${pays.length > 0 && html`<h2>${t('Olingan maoshlar')}</h2><div class="list">${pays.map((a) => html`<${Row} icon="check" tone="ok" title=${`${C.fmt(a.amount)} ${t('so‘m')}`} sub=${`${fmtDate(a.paid_date)} ${a.note || ''}`} />`)}</div>`}
   <//>`
 }

@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'preact/hooks'
 import { exportPDF, tbl, kv, h2, note } from './pdf.js'
-import { html, useT, useStore, Page, Stat, Row, Chips, Icon, Field, MoneyInput, Sheet, Empty, toast, ask, todayStr, fmtDate } from './ui.js'
+import { html, useT, useStore, Page, Stat, Row, Chips, Icon, Field, MoneyInput, Sheet, Empty, Switch, toast, ask, todayStr, fmtDate } from './ui.js'
 import { supabase, friendlyError } from './lib.js'
 import * as C from './calc.js'
+import { closeAndPay, ClosingsList } from './salary.js'
 
 const mcode = (D, id) => C.mLabel(C.live(D.models).find((m) => m.id === id) || (D.models || []).find((m) => m.id === id))
 const typeName = (D, id) => ((D.worker_types || []).find((x) => x.id === id) || {}).name || ''
@@ -59,18 +60,19 @@ export function WorkersPage({ go, membership }) {
 export function WorkerPage({ arg, go }) {
   const { t } = useT()
   const S = useStore(); const D = S.all(); const today = todayStr()
-  const [from, setFrom] = useState(C.monthStart(today)); const [to, setTo] = useState(today)
+  const [from, setFrom] = useState(C.live(D.salary_closings).some((c) => c.worker_id === arg) ? '' : C.monthStart(today)); const [to, setTo] = useState(today)
   const [sheet, setSheet] = useState(null)
   const [showCalc, setShowCalc] = useState(false); const [edit, setEdit] = useState(null)
   const l = C.workerLedger(D, arg, from, to)
   if (!l) return html`<${Page} title=${t('Ishchi')} back=${() => go('ishchilar')}><${Empty} text=${t('Ishchi topilmadi')} /><//>`
   const w = l.worker
   const rows = l.entries.filter((e) => C.inRange(e.work_date, from, to)).sort((a, b) => (a.work_date < b.work_date ? 1 : -1))
-  const advs = C.live(D.advances).filter((a) => a.worker_id === arg).sort((a, b) => (a.advance_date < b.advance_date ? 1 : -1))
-  const debts = C.live(D.debts).filter((a) => a.worker_id === arg)
-  const pays = C.live(D.salary_payments).filter((a) => a.worker_id === arg)
+  const advs = C.live(D.advances).filter((a) => a.worker_id === arg && !a.closing_id).sort((a, b) => (a.advance_date < b.advance_date ? 1 : -1))
+  const debts = C.live(D.debts).filter((a) => a.worker_id === arg && !a.closing_id)
+  const pays = C.live(D.salary_payments).filter((a) => a.worker_id === arg && !a.closing_id)
+  const closings = l.closings.slice().reverse()
 
-  const allIn = C.live(D.work_entries).filter((e) => e.worker_id === arg && C.inRange(e.work_date, from, to))
+  const allIn = C.live(D.work_entries).filter((e) => e.worker_id === arg && !e.closing_id && C.inRange(e.work_date, from, to))
   const byId = new Map(l.entries.map((e) => [e.id, e]))
   const cells = new Map(allIn.map((e) => [e.work_date + '|' + e.model_id, e]))
   const mids = [...new Set(allIn.map((e) => e.model_id))].sort((a, b) => mcode(D, a).localeCompare(mcode(D, b), undefined, { numeric: true }))
@@ -82,7 +84,7 @@ export function WorkerPage({ arg, go }) {
   const pAdv = C.sum(advs.filter((a) => a.status === 'paid' && inR(a.advance_date)), (a) => a.amount)
   const pDebt = C.sum(debts.filter((a) => inR(a.debt_date)), (a) => a.amount)
   const pPaid = C.sum(pays.filter((a) => inR(a.paid_date)), (a) => a.amount)
-  const net = l.periodEarned - pAdv - pDebt - pPaid
+  const net = l.openEarned - pAdv - pDebt - pPaid
   const editing = edit ? (C.live(D.work_entries).find((x) => x.id === edit.id) || edit) : null
 
   const typeRow = (D.worker_types || []).find((x) => x.id === w.worker_type_id)
@@ -96,10 +98,10 @@ export function WorkerPage({ arg, go }) {
         const day = mids.map((m) => cells.get(d + '|' + m))
         return [fmtDate(d).slice(0, 5), ...day.map((e) => (e ? e.pairs + (e.status === 'pending' && C.needApproval(D) ? '*' : e.status === 'returned' ? '!' : '') : '')), C.sum(day.filter((e) => e && e.status !== 'returned'), (e) => e.pairs) || '']
       }),
-      [[t('Juft'), ...mids.map((m) => colPairs(m)), l.periodPairs], [t('So‘m'), ...mids.map((m) => C.fmt(colMoney(m))), C.fmt(l.periodEarned)]]) +
+      [[t('Juft'), ...mids.map((m) => colPairs(m)), l.openPairs], [t('So‘m'), ...mids.map((m) => C.fmt(colMoney(m))), C.fmt(l.openEarned)]]) +
       note(t('* tasdiqlanmagan, ! qaytarilgan (hisobga olinmaydi)')) +
       h2(t('Hisob-kitob')) + kv([
-        [t('Ish soni (juft)'), C.fmt(l.periodPairs)], [t('Hisoblangan ish haqi'), C.fmt(l.periodEarned)],
+        [t('Ish soni (juft)'), C.fmt(l.openPairs)], [t('Hisoblangan ish haqi'), C.fmt(l.openEarned)],
         ['− ' + t('Avans'), C.fmt(pAdv)], ['− ' + t('Qarz'), C.fmt(pDebt)], ['− ' + t('To‘langan'), C.fmt(pPaid)],
         [t('Shu davr bo‘yicha qoladi'), C.fmt(net) + ' ' + t('so‘m'), true]]),
   })
@@ -124,10 +126,11 @@ export function WorkerPage({ arg, go }) {
     right=${w.phone ? html`<a class="icon-btn light" href=${'tel:' + w.phone}><${Icon} name="phone" size=${20} /></a>` : null}>
     <div class="card">
       <div class="kv big"><span>${t('Qolgan ish haqi')}</span><b class=${l.balance >= 0 ? 'pos' : 'neg'}>${C.fmt(l.balance)} ${t('so‘m')}</b></div>
+      ${l.carry ? html`<div class="kv"><span>${t('Oldingi hisobdan qoldiq')}</span><b>${C.fmt(l.carry)}</b></div>` : null}
       <div class="kv"><span>${t('Jami hisoblangan')}</span><b>${C.fmt(l.earned)}</b></div>
       <div class="kv"><span>− ${t('Berilgan avans')}</span><b>${C.fmt(l.advances)}</b></div>
       <div class="kv"><span>− ${t('Qarz')}</span><b>${C.fmt(l.debts)}</b></div>
-      <div class="kv"><span>− ${t('To‘langan maosh')}</span><b>${C.fmt(l.paid)}</b></div>
+      ${l.paid ? html`<div class="kv"><span>− ${t('To‘langan maosh')}</span><b>${C.fmt(l.paid)}</b></div>` : null}
       ${l.unverified > 0 && C.needApproval(D) && html`<div class="msg warn">${t('Shundan tasdiqlanmagan')}: ${C.fmt(l.unverified)} ${t('so‘m')}</div>`}
       ${l.noPrice > 0 && html`<div class="msg warn">${l.noPrice} ${t('ta ish uchun narx belgilanmagan (Modellar bo‘limi)')}</div>`}
     </div>
@@ -147,15 +150,15 @@ export function WorkerPage({ arg, go }) {
             ${day.map((e) => html`<td class=${!e ? 'zero' : e.status === 'pending' && C.needApproval(D) ? 'has pend tapc' : e.status === 'returned' ? 'ret tapc' : 'has tapc'} onClick=${e ? () => setEdit(e) : null}>${e ? e.pairs : '·'}</td>`)}
             <td class=${tot ? 'has' : 'zero'}>${tot || '·'}</td></tr>`
         })}</tbody>
-        <tfoot><tr><td>${t('Juft')}</td>${mids.map((m) => html`<td>${C.fmt(colPairs(m))}</td>`)}<td>${C.fmt(l.periodPairs)}</td></tr>
-          <tr><td>${t('So‘m')}</td>${mids.map((m) => html`<td>${C.fmt(colMoney(m))}</td>`)}<td>${C.fmt(l.periodEarned)}</td></tr></tfoot></table></div>
+        <tfoot><tr><td>${t('Juft')}</td>${mids.map((m) => html`<td>${C.fmt(colPairs(m))}</td>`)}<td>${C.fmt(l.openPairs)}</td></tr>
+          <tr><td>${t('So‘m')}</td>${mids.map((m) => html`<td>${C.fmt(colMoney(m))}</td>`)}<td>${C.fmt(l.openEarned)}</td></tr></tfoot></table></div>
       <p class="muted small"><span class="dot" style="background:#f59e0b"></span> ${t('Sariq: tasdiqlanmagan')} · <span class="dot" style="background:var(--red)"></span> ${t('Qizil: qaytarilgan')} · ${t('Katakni bossangiz tasdiqlash, tuzatish yoki qaytarish oynasi ochiladi.')}</p>`}
     <div class="two" style="margin-bottom:12px"><button class="btn" onClick=${() => setShowCalc(!showCalc)}><${Icon} name="chart" size=${18} />${t('Hisoblash')}</button>
       <button class="btn primary" onClick=${pdf}><${Icon} name="download" size=${18} />${t('PDF')}</button></div>
     ${showCalc && html`<div class="card">
       <div class="muted small">${fmtDate(from)} — ${fmtDate(to)}</div>
-      <div class="kv"><span>${t('Ish soni (juft)')}</span><b>${C.fmt(l.periodPairs)}</b></div>
-      <div class="kv"><span>${t('Hisoblangan ish haqi')}</span><b>${C.fmt(l.periodEarned)}</b></div>
+      <div class="kv"><span>${t('Ish soni (juft)')}</span><b>${C.fmt(l.openPairs)}</b></div>
+      <div class="kv"><span>${t('Hisoblangan ish haqi')}</span><b>${C.fmt(l.openEarned)}</b></div>
       <div class="kv"><span>− ${t('Avans')}</span><b>${C.fmt(pAdv)}</b></div>
       <div class="kv"><span>− ${t('Qarz')}</span><b>${C.fmt(pDebt)}</b></div>
       <div class="kv"><span>− ${t('To‘langan')}</span><b>${C.fmt(pPaid)}</b></div>
@@ -168,7 +171,8 @@ export function WorkerPage({ arg, go }) {
       ${a.status === 'paid' && html`<button class="btn sm ghost" onClick=${() => del('advances', a.id)}>${t('Arxivlash')}</button>`}
     </div>`)}</div>`}
     ${debts.length > 0 && html`<h2>${t('Qarzlar')}</h2><div class="list">${debts.map((a) => html`<${Row} icon="alert" tone="warn" title=${`${C.fmt(a.amount)} ${t('so‘m')}`} sub=${`${fmtDate(a.debt_date)} ${a.note || ''}`} right=${html`<button class="btn sm ghost" onClick=${() => del('debts', a.id)}><${Icon} name="archive" size=${16} /></button>`} />`)}</div>`}
-    ${pays.length > 0 && html`<h2>${t('To‘langan maoshlar')}</h2><div class="list">${pays.map((a) => html`<${Row} icon="cash" tone="ok" title=${`${C.fmt(a.amount)} ${t('so‘m')}`} sub=${`${fmtDate(a.paid_date)} ${a.note || ''}`} right=${html`<button class="btn sm ghost" onClick=${() => del('salary_payments', a.id)}><${Icon} name="archive" size=${16} /></button>`} />`)}</div>`}
+    ${pays.length > 0 && html`<h2>${t('Maosh to‘lovlari (joriy davr)')}</h2><div class="list">${pays.map((a) => html`<${Row} icon="cash" tone="ok" title=${`${C.fmt(a.amount)} ${t('so‘m')}`} sub=${`${fmtDate(a.paid_date)} ${a.note || ''}`} right=${html`<button class="btn sm ghost" onClick=${() => del('salary_payments', a.id)}><${Icon} name="archive" size=${16} /></button>`} />`)}</div>`}
+    <${ClosingsList} items=${closings} />
     <div style="margin-top:18px">${w.deleted_at
       ? html`<button class="btn block" onClick=${restoreWorker}>${t('Arxivdan qaytarish')}</button>`
       : html`<button class="btn danger block" onClick=${archiveWorker}><${Icon} name="archive" size=${18} />${t('Ishchini arxivlash')}</button>`}</div>
@@ -209,12 +213,14 @@ function EntryEdit({ e, price, onClose }) {
 
 function MoneySheet({ kind, worker, balance, onClose }) {
   const { t } = useT()
-  const S = useStore()
+  const S = useStore(); const D = S.all()
+  const [closeIt, setCloseIt] = useState(true)
   const [amount, setAmount] = useState(''); const [date, setDate] = useState(todayStr()); const [note, setNote] = useState('')
   const titles = { advances: 'Avans berish', debts: 'Qarz yozish', salary_payments: 'Maosh to‘lash' }
   async function save() {
     if (!amount || amount <= 0) return toast(t('Summani kiriting'), 'err')
     if (kind !== 'debts' && amount > balance && !(await ask(`${t('Summa qolgan ish haqidan katta')} (${C.fmt(balance)}). ${t('Davom etilsinmi?')}`))) return
+    if (kind === 'salary_payments' && closeIt) { closeAndPay(S, D, worker, { amount, date, note }); toast(t('Maosh to‘landi, hisob yopildi. Yangi davr boshlandi')); onClose(); return }
     const row = { worker_id: worker.id, amount, note }
     if (kind === 'advances') Object.assign(row, { status: 'paid', advance_date: date })
     else if (kind === 'debts') row.debt_date = date
@@ -225,6 +231,8 @@ function MoneySheet({ kind, worker, balance, onClose }) {
     <${Field} label=${t('Summa (so‘m)')}><${MoneyInput} value=${amount} onChange=${setAmount} /><//>
     <${Field} label=${t('Sana')}><input type="date" value=${date} onInput=${(e) => setDate(e.target.value)} /><//>
     <${Field} label=${t('Izoh')}><input value=${note} onInput=${(e) => setNote(e.target.value)} /><//>
+    ${kind === 'salary_payments' && html`<${Switch} on=${closeIt} onChange=${setCloseIt} label=${t('Hisobni yopib, yangi davr boshlash')} />
+      <span class="muted small">${closeIt ? (amount && balance - amount !== 0 ? `${t('Qoldiq keyingi davrga o‘tadi')}: ${C.fmt(balance - amount)} ${t('so‘m')}. ` : '') + t('Jadval, avans va to‘lovlar «To‘langan maoshlar» bo‘limiga saqlanadi, joriy hisob noldan boshlanadi.') : t('Faqat to‘lov yoziladi, hisob yopilmaydi.')}</span>`}
     <button class="btn primary block" onClick=${save}>${t('Saqlash')}</button>
   <//>`
 }

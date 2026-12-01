@@ -51,21 +51,29 @@ export function workerLedger(data, workerId, from, to, preEntries) {
   const worker = (data.workers || []).find((w) => w.id === workerId)
   if (!worker) return null
   const entries = (preEntries || pricedEntries(data)).filter((e) => e.worker_id === workerId)
+  const open = entries.filter((e) => !e.closing_id) // yopilmagan (joriy) davr
   const per = entries.filter((e) => inRange(e.work_date, from, to))
-  const advances = sum(live(data.advances).filter((a) => a.worker_id === workerId && a.status === 'paid'), (a) => a.amount)
-  const debts = sum(live(data.debts).filter((d) => d.worker_id === workerId), (d) => d.amount)
-  const paid = sum(live(data.salary_payments).filter((p) => p.worker_id === workerId), (p) => p.amount)
-  const earned = sum(entries, (e) => e.amount)
+  const perOpen = open.filter((e) => inRange(e.work_date, from, to))
+  const advances = sum(live(data.advances).filter((a) => a.worker_id === workerId && a.status === 'paid' && !a.closing_id), (a) => a.amount)
+  const debts = sum(live(data.debts).filter((d) => d.worker_id === workerId && !d.closing_id), (d) => d.amount)
+  const paid = sum(live(data.salary_payments).filter((p) => p.worker_id === workerId && !p.closing_id), (p) => p.amount)
+  const closings = live(data.salary_closings).filter((c) => c.worker_id === workerId)
+    .sort((a, b) => (a.closed_date + (a.created_at || '') < b.closed_date + (b.created_at || '') ? -1 : 1))
+  const last = closings[closings.length - 1]
+  const carry = last ? Number(last.balance_after) || 0 : 0
+  const earned = sum(open, (e) => e.amount)
   return {
-    worker, entries,
+    worker, entries, open, closings, carry,
     periodPairs: sum(per, (e) => e.pairs),
     periodEarned: sum(per, (e) => e.amount),
-    totalPairs: sum(entries, (e) => e.pairs),
+    openPairs: sum(perOpen, (e) => e.pairs),
+    openEarned: sum(perOpen, (e) => e.amount),
+    totalPairs: sum(open, (e) => e.pairs),
     earned,
-    unverified: sum(entries.filter((e) => e.status === 'pending'), (e) => e.amount),
+    unverified: sum(open.filter((e) => e.status === 'pending'), (e) => e.amount),
     advances, debts, paid,
-    balance: earned - advances - debts - paid,
-    noPrice: entries.filter((e) => e.price === null).length,
+    balance: carry + earned - advances - debts - paid,
+    noPrice: open.filter((e) => e.price === null).length,
   }
 }
 
